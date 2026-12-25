@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="origin">
+<title>Live location</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --warn:#fbbf24; }
+  html, body { height:100%; margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  #wrap { display:flex; flex-direction:column; height:100%; }
+  header { padding:10px 14px; padding-top:calc(10px + env(safe-area-inset-top,0px)); background:var(--card); display:flex; align-items:center; gap:10px; }
+  header .dot { width:10px; height:10px; border-radius:50%; background:#22c55e; flex:none; }
+  header .dot.off { background:#ef4444; } header .dot.stale { background:var(--warn); }
+  #title { font-weight:700; font-size:1rem; }
+  #map { flex:1; min-height:0; }
+  footer { padding:10px 14px; padding-bottom:calc(10px + env(safe-area-inset-bottom,0px)); background:var(--card); font-size:.85rem; }
+  #info { color:var(--muted); line-height:1.5; }
+  #warn { color:var(--warn); margin-top:4px; }
+  .btns { display:flex; gap:8px; margin-top:8px; }
+  .btns a, .btns button { flex:1; text-align:center; padding:9px 6px; border-radius:9px; border:1px solid #334155; background:#0b1220; color:var(--text); font-size:.85rem; text-decoration:none; cursor:pointer; }
+  #msg { white-space:pre-line; position:absolute; inset:0; z-index:1000; display:none; align-items:center; justify-content:center; text-align:center; padding:30px; background:rgba(15,23,42,.94); font-size:1.05rem; line-height:1.6; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header><span class="dot off" id="dot"></span><span id="title">Live location</span></header>
+  <div id="map"></div>
+  <footer>
+    <div id="info">Loading…</div>
+    <div id="warn"></div>
+    <div class="btns"><button id="recenter">Re-centre</button><a id="gmaps" target="_blank" rel="noopener">Open in Google Maps</a></div>
+  </footer>
+</div>
+<div id="msg"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+// ------------ EDIT THESE 2 LINES (see LIVE_SETUP.txt) ------------
+const DB_URL   = 'https://bdgridmappro-default-rtdb.asia-southeast1.firebasedatabase.app';                              // same address as DB_URL in LiveConfig.java (no slash at the end)
+const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';       // free map for light use. For many viewers switch to a licensed map service.
+const TILE_ATTR = '© OpenStreetMap contributors';
+// -----------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+const token = new URLSearchParams(location.search).get('s') || '';
+const map = L.map('map', { zoomControl: true }).setView([23.8, 90.4], 6);
+L.tileLayer(TILE_URL, { maxZoom: 19, attribution: TILE_ATTR }).addTo(map);
+let marker = null, ring = null, trail = null, pts = [], follow = true, last = null, ended = false, timer = null;
+
+function show(msg) { const m = $('msg'); m.textContent = msg; m.style.display = 'flex'; }
+function hideMsg() { $('msg').style.display = 'none'; }
+function ago(ms) { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); if (s < 60) return s + ' s ago'; if (s < 3600) return Math.round(s / 60) + ' min ago'; return Math.round(s / 3600) + ' h ago'; }
+function left(ms) { const s = Math.max(0, Math.round((ms - Date.now()) / 1000)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return h ? h + ' h ' + m + ' min' : m + ' min'; }
+
+function end(text) { ended = true; clearTimeout(timer); $('dot').className = 'dot off'; show(text || 'This live location has ended.'); }
+
+function paint() {
+  if (!last) return;
+  const age = Date.now() - last.t, stale = age > 120000;
+  $('dot').className = 'dot' + (stale ? ' stale' : '');
+  const bits = ['Updated ' + ago(last.t)];
+  if (last.spd > 0.5) bits.push(Math.round(last.spd * 3.6) + ' km/h');
+  if (last.acc) bits.push('±' + last.acc + ' m');
+  bits.push('link ends in ' + left(last.exp));
+  $('info').textContent = bits.join(' · ');
+  $('warn').textContent = stale ? 'No new position for a while - the phone may be offline, indoors, or in battery-saver mode.' : '';
+}
+
+async function poll() {
+  if (ended) return;
+  try {
+    const r = await fetch(DB_URL + '/shares/' + encodeURIComponent(token) + '.json', { cache: 'no-store' });
+    if (r.status === 401 || r.status === 403) { end(); return; }          // expired: the database no longer allows reading it
+    const d = await r.json();
+    if (!d) { end(); return; }                                            // stopped by the sender
+    if (Date.now() > d.exp) { end(); return; }
+    hideMsg();
+    $('title').textContent = d.name ? d.name + ' - live location' : 'Live location';
+    document.title = $('title').textContent;
+    if (typeof d.lat !== 'number') { $('info').textContent = 'Waiting for the first GPS position…'; }
+    else {
+      last = d;
+      const ll = [d.lat, d.lon];
+      if (!marker) {
+        marker = L.circleMarker(ll, { radius: 9, color: '#fff', weight: 3, fillColor: '#2563eb', fillOpacity: 1 }).addTo(map);
+        ring = L.circle(ll, { radius: d.acc || 20, color: '#2563eb', weight: 1, fillOpacity: .12 }).addTo(map);
+        trail = L.polyline([], { color: '#2563eb', weight: 4, opacity: .6 }).addTo(map);
+        map.setView(ll, 16);
+      }
+      marker.setLatLng(ll); ring.setLatLng(ll).setRadius(d.acc || 20);
+      if (!pts.length || pts[pts.length - 1][0] !== d.lat || pts[pts.length - 1][1] !== d.lon) { pts.push(ll); if (pts.length > 200) pts.shift(); trail.setLatLngs(pts); }
+      if (follow) map.panTo(ll, { animate: true });
+      $('gmaps').href = 'https://www.google.com/maps?q=' + d.lat + ',' + d.lon;
+      paint();
+    }
+  } catch (e) {
+    $('warn').textContent = 'Connection problem - trying again…';
+  }
+  timer = setTimeout(poll, document.hidden ? 20000 : 3000);          // 3 s while visible
+}
+
+map.on('dragstart', () => { follow = false; });
+$('recenter').onclick = () => { follow = true; if (last) map.setView([last.lat, last.lon], Math.max(map.getZoom(), 16)); };
+setInterval(paint, 1000);
+
+if (!token) show('This page needs a live-location link.\nAsk the sender to send it again.');
+else if (DB_URL.indexOf('PASTE_') === 0) show('Not set up yet: DB_URL is missing in this page.');
+else poll();
+</script>
+</body>
+</html>
